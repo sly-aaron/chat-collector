@@ -1,0 +1,29 @@
+# 依赖与产物
+node_modules/
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+*.log
+
+# 数据与本机状态（绝不入库）
+.cache/
+.tmp/
+archive/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+tokens.json
+keys.json
+accounts.json
+app.json
+llm.json
+
+# 环境
+.env
+.env.*
+!.gitignore
