@@ -106,6 +106,35 @@ function cleanText(s) {
 }
 
 /** 解析一条消息体：返回 { uid, name, text } */
+
+const URL_RE = /https?:\/\/[^\s"'<>()\\]+/g
+
+function pickField(raw, keys) {
+  for (const k of keys) {
+    const m = raw.match(new RegExp('"' + k + '"\\s*:\\s*"([^"]{1,120})"'))
+    if (m && m[1].trim()) return m[1].trim()
+    const m2 = raw.match(new RegExp(k + '\\s*=\\s*"([^"]{1,120})"'))
+    if (m2 && m2[1].trim()) return m2[1].trim()
+  }
+  return ''
+}
+
+/** 把链接/文件消息补成可读文本；判定从严，避免把普通文本误标成文件 */
+function enrichLinkOrFile(text, raw) {
+  if (text) return text
+  const urls = [...new Set(raw.match(URL_RE) || [])]
+  const fileName = pickField(raw, ['fileName', 'filename', 'file_name'])
+  const title = pickField(raw, ['title', 'desc'])
+  const looksFile = /\.(pdf|docx?|xlsx?|pptx?|zip|rar|7z|txt|csv|md|apk|exe|iso|bin|img)\b/i
+
+  if (fileName) return urls.length ? `[文件] ${fileName} ${urls[0]}` : `[文件] ${fileName}`
+  if (title && looksFile.test(title)) return urls.length ? `[文件] ${title} ${urls[0]}` : `[文件] ${title}`
+  if (title && urls.length) return `[链接] ${title} ${urls[0]}`
+  if (urls.length) return `[链接] ${urls[0]}`
+  if (title && title.length <= 80) return title
+  return text
+}
+
 export function parseRow(bodyBuf, nameField, type) {
   let parts = []
   let raw = ''
@@ -122,5 +151,6 @@ export function parseRow(bodyBuf, nameField, type) {
   let text = cleanText(parts.join(' '))
   if (name && text.startsWith(name)) text = text.slice(name.length).trim()
   text = cleanText(text)
+  try { text = enrichLinkOrFile(text, raw) } catch { }
   return { uid: uidM ? uidM[0] : '', name, text }
 }
