@@ -33,3 +33,20 @@ node qqdirect/auto.mjs            # 之后每 5 分钟跑一次增量
 | `QQ_UIN` | 自己的 QQ 号（用于头像/ownerId） |
 
 优先级：环境变量 > `archive/` 下的文件。
+
+---
+
+## 维护提示（发版时）
+
+GitHub Release 正文如果用 PowerShell 的 `Invoke-RestMethod` 上传，必须显式用 UTF-8 字节，否则中文会变成 `?`：
+
+```powershell
+$json  = @{ body = $notes } | ConvertTo-Json
+$bytes = [Text.Encoding]::UTF8.GetBytes($json)
+Invoke-RestMethod -Method Patch -Uri $api -Headers @{
+  Authorization = "token $env:GH_TOKEN"
+  'Content-Type' = 'application/json; charset=utf-8'
+} -Body $bytes
+```
+
+仓库里的 `.md` 走 git 推送，不受影响。
