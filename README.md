@@ -25,6 +25,7 @@ QQ   ──► 本地索引服务 :5037 ─┤        （远程数据源插件�
 |---|---|---|---|
 | **bridge** | ChatLab 远程数据源实现：`/sessions`、`/sessions/:id/messages` | 5034 微信 / 5035 QQ | `bridge/` |
 | **qqdirect** | 绕过上游索引截断：自解密 + 分块扫描 + 本地索引 | — | `qqdirect/` |
+| **collector** | Windows 桌面采集器（托盘点启停、取密钥、显示端口） | — | `collector/` |
 | 微信阅读服务 | 直读微信本地库，提供标准 API | 5036 | 外部二进制 |
 | QQ 索引服务 | 索引 QQ 本地库，提供同样的 API | 5037 | 外部二进制 |
 | 脚本 | 头像导出、媒体回填、段落拆分 | — | `scripts/` |
@@ -65,6 +66,18 @@ node bridge\bridge.mjs --platform qq     --port 5035
 | 每次拉取 | 1000 | 1000 |
 
 保存后进入「管理订阅」，勾选会话。首次全量（QQ 单会话首批 2 万条），之后按 `since` 增量。
+
+### 2.4 桌面采集器
+
+`collector/` 是一个托盘常驻的小程序：一键启停四个服务、获取/注册密钥、显示端口状态。
+
+```
+collector\ChatCollector.exe            # 显示窗口
+collector\ChatCollector.exe --silent   # 静默驻留托盘
+```
+
+> 仓库里的 `collector/` 只包含界面部分。编译完整程序还需要密钥模块的三个 C# 文件，
+> 它们在私有仓库 `chat-collector-hooks/collector-key/` 中。开箱即用请直接下载 Release 里的 exe。
 
 ### 2.4 运行时配置
 
@@ -139,6 +152,7 @@ chat-collector/
 │   ├── catchup.mjs     按会话补齐历史空洞
 │   ├── qqmembers.mjs   导出 uid→昵称/QQ 号映射
 │   └── c2c-salvage.mjs 私聊表损坏时的抢救式读取
+├── collector/          桌面采集器（WinForms，源码含界面，密钥模块见私有仓库）
 ├── scripts/            头像导出、媒体回填
 └── docs/               架构、对比、ChatLab 协议、排障
 ```
@@ -208,7 +222,8 @@ node qqdirect\auto.mjs          # 增量
 |---|---|---|
 | `bridge/` `qqdirect/` `scripts/` | ✅ | Node 源码 |
 | `docs/` | ✅ | 架构、对比、协议、排障 |
-| 客户端 GUI、密钥获取模块 | ❌ | 与具体客户端的运行时分析相关，本地保留 |
+| `collector/`（界面） | ✅ | Program / Forms / UiKit / 图标 |
+| `collector/` 密钥模块、`hooks/` | ❌ | 在私有仓库 `chat-collector-hooks` |
 | `*.exe` `*.dll` `*.obj` | ❌ | 构建产物 |
 | `archive/` `.cache/` `*.db` `*.jsonl` | ❌ | 数据、索引、密钥 |
 
