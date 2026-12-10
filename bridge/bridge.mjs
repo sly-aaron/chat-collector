@@ -2,11 +2,10 @@
 //   微信: node tools/bridge.mjs --platform wechat --port 5034
 //   QQ:   node tools/bridge.mjs --platform qq     --port 5035
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 import { join, dirname, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { recentOverlay } from '../qqdirect/qqrecent.mjs'
-import { loadIndexV2, messagesV2 } from '../qqdirect/qqrebuild.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const archive = join(here, '..', 'archive')
@@ -160,6 +159,50 @@ const unescapeXml = (s) =>
 
 // ---------- QQ 头像：把 http(s) 头像转成 data URI（ChatLab 不加载远程图片） ----------
 const qqAvatarData = new Map()
+/**
+ * 上游给的是远程头像地址；ChatLab 不加载远程图片，需要内联成 data URI。
+ *
+ * **不能同步下载**：一个 500 人的群意味着 500 次请求，实测把一页 800 条拖到 95 秒，
+ * ChatLab 会直接超时。这里的策略是「磁盘缓存 + 后台预热」：
+ * 命中就立刻返回；没命中先返回空，后台下载完写盘，下一次请求就有了。
+ */
+const avatarDir = join(archive, 'qq-avatar-cache')
+const avatarInflight = new Set()
+try { mkdirSync(avatarDir, { recursive: true }) } catch { }
+
+const avatarKey = (url) => createHash('sha1').update(url).digest('hex')
+const avatarPath = (url) => join(avatarDir, avatarKey(url) + '.txt')
+
+function inlineAvatar(url) {
+  const u = String(url || '').trim()
+  if (!/^https?:/i.test(u)) return undefined
+  if (qqAvatarData.has(u)) return qqAvatarData.get(u)
+  const p = avatarPath(u)
+  try {
+    const v = readFileSync(p, 'utf8')
+    if (v && v.startsWith('data:')) {
+      qqAvatarData.set(u, v)
+      return v
+    }
+  } catch { }
+  if (!avatarInflight.has(u)) {
+    avatarInflight.add(u)
+    fetch(u, { signal: AbortSignal.timeout(10000) })
+      .then(async (r) => {
+        if (!r.ok) return
+        const ct = (r.headers.get('content-type') || 'image/jpeg').split(';')[0]
+        const buf = Buffer.from(await r.arrayBuffer())
+        if (buf.length <= 64) return
+        const uri = `data:${ct};base64,` + buf.toString('base64')
+        qqAvatarData.set(u, uri)
+        try { writeFileSync(p, uri) } catch { }
+      })
+      .catch(() => { })
+      .finally(() => avatarInflight.delete(u))
+  }
+  return undefined
+}
+
 async function ensureQqAvatar(uid) {
   if (!uid) return undefined
   if (qqAvatarData.has(uid)) return qqAvatarData.get(uid)
@@ -251,7 +294,6 @@ const enrichPayload = (data, sid) => {
   return data
 }
 
-/** 元数据源：qqdirect 的 v2 索引（群名/成员/头像）。只读 index.json 与 members.json，不读 msgs。 */
 const loadV2Index = () => {
   if (loadV2Index._cache && loadV2Index._mtime === loadV2Index._stat) return loadV2Index._cache
   const p = join(archive, '..', '.cache', 'qq', 'v2', 'index.json')
@@ -262,11 +304,6 @@ const loadV2Index = () => {
     loadV2Index._mtime = st.mtimeMs
     return loadV2Index._cache
   } catch { return null }
-}
-const metaOfSession = (id) => {
-  const idx = loadV2Index()
-  if (!idx || !idx.sessions) return {}
-  return (idx.sessions.find((s) => String(s.chat) === String(id))) || {}
 }
 
 /** 正文无效：空串，或只是一个 uid（qqflow 解析失败时会把 sender 回填成正文） */
@@ -299,6 +336,22 @@ const normalizeQfMessage = (m) => {
   }
 }
 
+/**
+ * 群名后备表：**只读 v2 索引里的 name 字段**（33 KB），不读任何消息数据。
+ *
+ * qqflow 自己能解析 150/167 个群名，剩下 17 个只有群号 —— 那批名字原先由本地索引
+ * 从群信息库与改名消息里得到。合并方案下线后，这张纯名称表留作兜底。
+ */
+let v2Names = new Map()
+try {
+  const idx = JSON.parse(readFileSync(join(archive, '..', '.cache', 'qq', 'v2', 'index.json'), 'utf8').replace(/^\uFEFF/, ''))
+  for (const it of idx.sessions || []) {
+    const name = String(it.name || '').trim()
+    if (name && !/^\d+$/.test(name) && !/^QQ群? \d+$/.test(name)) v2Names.set(String(it.chat), name)
+  }
+  console.error('[bridge:qq] 群名后备表:', v2Names.size)
+} catch { }
+
 /** 会话名是否为占位（只有群号 / 只有群号加前缀 / 只有 uid） */
 const isGenericName = (name, id) => {
   const s = String(name || '').trim()
@@ -316,10 +369,13 @@ const pickName = (v2Name, upName, id, prefix = 'QQ群 ') => {
   const b = String(upName || '').trim()
   if (!isGenericName(a, id)) return a
   if (!isGenericName(b, id)) return b
+  // 上游与参数都没给出真名时，用纯名称后备表
+  const c = v2Names.get(String(id))
+  if (c && !isGenericName(c, id)) return c
   return a || b || prefix + id
 }
 
-/** qqflow 的会话列表（5 分钟缓存），用于补名与补齐 v2 缺的会话 */
+/** qqflow 的会话列表（5 分钟缓存）：QQ 侧唯一来源 */
 let qfListCache = { at: 0, list: [] }
 const qfSessions = async () => {
   if (Date.now() - qfListCache.at < 300000 && qfListCache.list.length) return qfListCache.list
@@ -330,7 +386,7 @@ const qfSessions = async () => {
   return qfListCache.list
 }
 
-// ---------- 两源合并（qqflow 与 qqdirect 平权） ----------
+// ---------- 单源取数（qqflow）的内容合并工具 ----------
 
 const MARKER_RE = /\[(图片|文件|链接|拍一拍)\]/
 const URL_RE = /https?:\/\/[^\s"'<>\\)]+/
@@ -363,7 +419,7 @@ const stripParts = (text) => {
 
 /**
  * 合并两条正文：**正文取信息量大的那条**，类型标记与 URL 只要能拿到就都带上。
- * 典型例子：qqflow 只给标题、qqdirect 只给 `[链接] URL`，合起来才是「[链接] 标题 URL」。
+ * 典型例子：解析器只给标题、另一处只给 URL，合起来才是「[链接] 标题 URL」。
  */
 const mergeContent = (a, b) => {
   if (contentScore(a) < 0 && contentScore(b) < 0) return ''
@@ -396,126 +452,76 @@ const pickMemberName = (a, b, uid) => {
 }
 
 /**
- * 合并取数：qqflow 与 qqdirect **同一批次窗口内按消息 id 取并集**。
- * 正文按信息量取优并互补（类型标记 / URL），昵称取可用的那个。
- * 两个源各有对方缺的消息，并集比任何单源都全。
- * 返回 null 表示两个源都没有数据，交给调用方兜底。
+ * 单一来源：**qqflow 就是 QQ 侧唯一的数据源**。
+ *
+ * 桥接只做三件事：消息归一（昵称清洗、类型标记本地化）、头像内联成 data URI、
+ * 补会话名与 ownerId。索引侧的缺口（坏页截断、群名、名册、头像）已在 qqflow 内修好，
+ * 这里不再与本地索引取并集。
+ * 返回 null 表示上游没有这个会话，交给调用方继续（微信路径）。
  */
-const qqMergedMessages = async (id, since, limitRaw, skipUpstream = false) => {
+const qqFlowMessages = async (id, since, limitRaw) => {
   const limit0 = Number(limitRaw || 500)
   const effLimit = since <= 1 ? Math.max(limit0, 20000) : limit0
-
-  let up = null
-  if (!skipUpstream) {
-    try {
-      up = await call(`/chatlab/sessions/${encodeURIComponent(id)}/messages?format=chatlab&since=${since}&limit=${effLimit}`)
-    } catch (e) {
-      console.error('[bridge:qq] qqflow messages failed:', e.message)
-    }
+  let up
+  try {
+    up = await call(`/chatlab/sessions/${encodeURIComponent(id)}/messages?format=chatlab&since=${since}&limit=${effLimit}`)
+  } catch (e) {
+    if (!/404/.test(String(e.message))) console.error('[bridge:qq] qqflow messages failed:', e.message)
+    return null
   }
+  const raw = up.messages || []
+  if (!raw.length && !up.meta) return null
 
-  const sess = metaOfSession(id)
-  const hasV2 = Boolean(sess.chat)
-
-  // 两源各取一份；v2 多留一些余量，避免窗口被 qqflow 的页边界裁掉
-  let v2rows = []
-  if (hasV2) {
-    try {
-      v2rows = messagesV2(id, since, Math.min(effLimit + 2000, 30000))
-    } catch (e) {
-      console.error('[bridge:qq] v2 read failed:', e.message)
-    }
-  }
-
-  const qf = (up && up.messages) || []
-  if (!qf.length && !v2rows.length) return null
-
-  // 按 id 归并
-  const merged = new Map()
-  const put = (id, ts, type, uid, name, content) => {
-    const key = String(id)
-    const cur = merged.get(key)
-    if (!cur) {
-      merged.set(key, {
-        platformMessageId: key,
-        timestamp: Number(ts || 0),
-        type: Number(type || 0),
-        sender: uid || '',
-        accountName: name || '',
-        content: content || '',
-      })
-      return
-    }
-    if (!cur.sender && uid) cur.sender = uid
-    cur.accountName = pickMemberName(cur.accountName, name, cur.sender || uid)
-    cur.content = mergeContent(cur.content, content)
-    if (!cur.timestamp) cur.timestamp = Number(ts || 0)
-  }
-
-  for (const m of qf) {
-    const n = normalizeQfMessage(m)
-    put(n.platformMessageId, n.timestamp, n.type, n.sender, n.accountName, n.content)
-  }
-  for (const r of v2rows) {
-    put(r.id, r.ts, r.type, r.s || '', r.n || '', r.t || '')
-  }
-
-  // 排序 + 分页（同秒不截断）
-  let rows = [...merged.values()].sort((a, b) => a.timestamp - b.timestamp || String(a.platformMessageId).localeCompare(String(b.platformMessageId)))
-  if (rows.length > effLimit) {
-    const cut = rows[effLimit - 1].timestamp
-    let end = effLimit
-    while (end < rows.length && rows[end].timestamp === cut) end++
-    rows = rows.slice(0, end)
-  }
-
-  for (const x of rows) {
-    if (!x.accountName) x.accountName = x.sender || ''
-    // 两个源都没有正文：本地库里这条消息确实没存内容（空 body 或只有 uid 的系统事件）。
-    // 留空会让下游看起来像「解析失败」，标记出来至少保留「这里发生过一条消息」。
+  const page = raw.map(normalizeQfMessage)
+  for (const x of page) {
     if (!x.content) x.content = '[无文本内容]'
   }
-  const page = rows
-  const uids = [...new Set(page.map((x) => x.sender).filter(Boolean))].slice(0, 120)
+
+  const uids = [...new Set(page.map((x) => x.sender).filter(Boolean))].slice(0, 200)
   await Promise.all(uids.map((u) => ensureQqAvatar(u)))
 
+  // 成员以 qqflow 的名册为准（本页发言人 ∪ 群名册），头像内联
   const memberMap = new Map()
+  for (const mem of up.members || []) {
+    const pid = String(mem.platformId || '')
+    if (!pid) continue
+    const name = usableName(mem.accountName, pid) ? mem.accountName : (qqMemberMap.get(pid) || pid)
+    memberMap.set(pid, {
+      platformId: pid,
+      accountName: name,
+      groupNickname: mem.groupNickname || '',
+      avatar: (mem.avatar && inlineAvatar(mem.avatar)) || qqAvatarData.get(pid),
+    })
+  }
   for (const x of page) {
     const key = x.sender || x.accountName
     if (!key || memberMap.has(key)) continue
-    memberMap.set(key, {
-      platformId: x.sender || key,
-      accountName: x.accountName || key,
-      avatar: qqAvatarData.get(x.sender),
-    })
+    memberMap.set(key, { platformId: x.sender || key, accountName: x.accountName || key, avatar: qqAvatarData.get(x.sender) })
   }
+
+  const upOwner = up.meta && up.meta.ownerId
   const selfEntry = [...qqUinMap.entries()].find(([, uin]) => String(uin) === String(selfUin))
-  const ownerId = selfEntry ? selfEntry[0] : undefined
+  const ownerId = (upOwner && /^u_/.test(String(upOwner))) ? upOwner : (selfEntry ? selfEntry[0] : undefined)
   if (ownerId && !memberMap.has(ownerId)) {
     memberMap.set(ownerId, { platformId: ownerId, accountName: qqMemberMap.get(ownerId) || '我', avatar: qqAvatarData.get(ownerId) })
   }
 
   const last = page[page.length - 1]
-  const moreByV2 = merged.size > page.length
   return {
-    chatlab: {
-      version: '0.0.2',
-      exportedAt: Math.floor(Date.now() / 1000),
-      generator: up ? 'qqflow+qqdirect' : 'qqdirect',
-    },
+    chatlab: { version: '0.0.2', exportedAt: Math.floor(Date.now() / 1000), generator: 'qqflow' },
     meta: {
       groupId: id,
-      name: pickName(sess.name, up && up.meta && up.meta.name, id, sess.kind === 'private' ? 'QQ ' : 'QQ群 '),
+      name: pickName('', up.meta && up.meta.name, id, 'QQ群 '),
       platform: 'qq',
-      type: sess.kind === 'private' ? 'private' : ((up && up.meta && up.meta.type) || 'group'),
+      type: (up.meta && up.meta.type) || 'group',
       ownerId,
     },
     members: [...memberMap.values()].slice(0, 500),
     messages: page,
     sync: {
-      hasMore: moreByV2 || Boolean(up && up.sync && up.sync.hasMore),
+      hasMore: Boolean(up.sync && up.sync.hasMore),
       nextSince: last ? last.timestamp : since,
-      nextCursor: up && up.sync && up.sync.nextCursor,
+      nextCursor: up.sync && up.sync.nextCursor,
     },
   }
 }
@@ -531,53 +537,20 @@ const server = createServer(async (req, res) => {
 
     if (p === '/sessions') {
       if (!isWx) {
-        const v2 = loadIndexV2()
-        if (v2 && v2.sessions && v2.sessions.length) {
-          const qf = await qfSessions()
-          const qfBy = new Map(qf.map((s) => [String(s.id), s]))
-          const list = v2.sessions.map((s) => {
-            const id = String(s.chat)
-            const up = qfBy.get(id)
-            return {
-              id,
-              name: pickName(s.name, up && up.name, id, s.kind === 'private' ? 'QQ ' : 'QQ群 '),
-              platform: 'qq',
-              type: s.kind === 'private' ? 'private' : 'group',
-              // 正文由 qqflow 提供，条数以它为准（缺的会话退回 v2 计数）
-              messageCount: up ? Number(up.messageCount || s.count) : s.count,
-              lastMessageAt: up ? Math.max(Number(up.lastMessageAt || 0), s.last || 0) : s.last,
-            }
-          })
-          const byId = new Map(list.map((s) => [s.id, s]))
-          // qqflow 有、v2 索引没有的会话也补进来
-          for (const [id, up] of qfBy) {
-            if (byId.has(id)) continue
-            byId.set(id, {
-              id,
-              name: pickName('', up.name, id, up.type === 'private' ? 'QQ ' : 'QQ群 '),
-              platform: 'qq',
-              type: up.type || 'group',
-              messageCount: Number(up.messageCount || 0),
-              lastMessageAt: Number(up.lastMessageAt || 0),
-            })
-          }
-          try {
-            // qqflow 是实时的，条数已经包含新消息；这里只补两边都没有的会话，
-            // 不再把 overlay 的增量加到已有会话上（那会重复计数）。
-            const ov = recentOverlay(0)
-            for (const o of ov.sessions) {
-              const id = String(o.chat)
-              if (id === '0' || byId.has(id)) continue
-              byId.set(id, { id, name: 'QQ ' + id, platform: 'qq', type: 'group', messageCount: o.count, lastMessageAt: o.last })
-            }
-          } catch (e) {
-            console.error('[bridge:qq] overlay on v2 failed:', e.message)
-          }
-          return json(res, 200, { sessions: [...byId.values()] })
-        }
+        // 会话清单同样只来自 qqflow
+        const qf = await qfSessions()
+        const sessions = qf.map((x) => ({
+          id: String(x.id),
+          name: pickName('', x.name, String(x.id), x.type === 'private' ? 'QQ ' : 'QQ群 '),
+          platform: 'qq',
+          type: x.type || 'group',
+          messageCount: Number(x.messageCount || 0),
+          lastMessageAt: Number(x.lastMessageAt || 0),
+        }))
+        return json(res, 200, { sessions })
       }
       const rows = await listAll()
-      let sessions = rows.map((s) => ({
+      const sessions = rows.map((s) => ({
         id: String(s.id),
         name: s.name || String(s.id),
         platform: s.platform || platform,
@@ -585,25 +558,6 @@ const server = createServer(async (req, res) => {
         messageCount: Number(s.messageCount || 0),
         lastMessageAt: Number(s.lastMessageAt || 0),
       }))
-      if (!isWx) {
-        try {
-          const cap = sessions.reduce((m, s) => Math.max(m, s.lastMessageAt || 0), 0)
-          const ov = recentOverlay(cap)
-          const byId = new Map(sessions.map((s) => [s.id, s]))
-          for (const o of ov.sessions) {
-            const id = String(o.chat)
-            if (id === '0') continue
-            const cur = byId.get(id)
-            if (cur) {
-              cur.messageCount += o.count
-              cur.lastMessageAt = Math.max(cur.lastMessageAt, o.last)
-            } else {
-              byId.set(id, { id, name: 'QQ ' + id, platform: 'qq', type: 'group', messageCount: o.count, lastMessageAt: o.last })
-            }
-          }
-          sessions = [...byId.values()]
-        } catch (e) { console.error('[bridge:qq] overlay sessions failed:', e.message) }
-      }
       return json(res, 200, { sessions })
     }
 
@@ -613,109 +567,13 @@ const server = createServer(async (req, res) => {
       let since = Number(url.searchParams.get('since') || 0)
       if (!(since > 0)) since = 1
       if (!isWx) {
-        // 合并取数优先：两源并集，按消息 id 择优合并。
-        // 若已知该会话不在 qqflow（列表缓存有效），直接走 qqdirect，省掉一次慢请求。
-        const qfIds = new Set(qfListCache.list.map((x) => String(x.id)))
-        // 会话列表缓存有效且里面没有这个 id → 跳过上游请求，直接用本地索引
-        const skipUpstream = qfIds.size > 0 && !qfIds.has(id)
-        const mergedPayload = await qqMergedMessages(id, since, url.searchParams.get('limit'), skipUpstream)
-        if (mergedPayload) return json(res, 200, mergedPayload)
-      }
-      if (!isWx) {
-        const v2 = loadIndexV2()
-        if (v2 && v2.sessions && v2.sessions.some((s) => String(s.chat) === id)) {
-          const limit0 = Number(url.searchParams.get('limit') || 500)
-          // 首次拉取（since<=1）多给一些，避免订阅后只导入一页
-          const effLimit = since <= 1 ? Math.max(limit0, 20000) : limit0
-          let rows = messagesV2(id, since, effLimit + 200)
-          try {
-            const cap = v2.sessions.reduce((m, s) => Math.max(m, s.last || 0), 0)
-            const ov = recentOverlay(cap)
-            const have = new Set(rows.map((r) => String(r.id)))
-            const extra = ov.msgs
-              .filter((m) => String(m.chat) === id && m.ts > since && !have.has(String(m.id)))
-              .map((m) => ({ id: m.id, ts: m.ts, type: m.type, s: m.uid, n: m.name, t: m.t }))
-            if (extra.length) {
-              rows = [...rows, ...extra].sort((a, b) => a.ts - b.ts).slice(0, effLimit)
-            }
-          } catch { }
-          // 同秒消息不截断：把与末条同 ts 的补全
-          if (rows.length > effLimit) {
-            const cut = rows[effLimit - 1].ts
-            let end = effLimit
-            while (end < rows.length && rows[end].ts === cut) end++
-            rows = rows.slice(0, end)
-          }
-          const page = rows.map((r) => ({
-            platformMessageId: String(r.id),
-            sender: r.s || r.n || '',
-            accountName: r.n || qqMemberMap.get(r.s) || r.s || '',
-            timestamp: r.ts,
-            type: r.type,
-            content: tidyContent(r.t || ''),
-          }))
-          // 补头像（最多 40 个发送者，带缓存）
-          const uids = [...new Set(page.map((m) => m.sender).filter(Boolean))].slice(0, 120)
-          await Promise.all(uids.map((u) => ensureQqAvatar(u)))
-          const sessMeta = (v2.sessions || []).find((s) => String(s.chat) === id) || {}
-          const memberMap = new Map()
-          for (const m of page) {
-            const key = m.sender || m.accountName
-            if (!key || memberMap.has(key)) continue
-            const av = qqAvatarData.get(m.sender)
-            memberMap.set(key, { platformId: m.sender || key, accountName: m.accountName || key, avatar: av })
-          }
-          // ownerId 必须是成员 platformId（u_xxx），否则 ChatLab 话题生成会失败
-          const selfEntry = [...qqUinMap.entries()].find(([, uin]) => String(uin) === String(selfUin))
-          const ownerId = selfEntry ? selfEntry[0] : undefined
-          if (ownerId && !memberMap.has(ownerId)) {
-            memberMap.set(ownerId, { platformId: ownerId, accountName: qqMemberMap.get(ownerId) || '我', avatar: qqAvatarData.get(ownerId) })
-          }
-          return json(res, 200, {
-            chatlab: { version: '0.0.2', exportedAt: Math.floor(Date.now() / 1000), generator: 'qqdirect' },
-            meta: {
-              groupId: id,
-              name: sessMeta.name || ('QQ群 ' + id),
-              platform: 'qq',
-              type: sessMeta.kind === 'private' ? 'private' : 'group',
-              ownerId,
-            },
-            members: [...memberMap.values()].slice(0, 500),
-            messages: page,
-            sync: { hasMore: rows.length >= effLimit, nextSince: page.length ? page[page.length - 1].timestamp : since },
-          })
-        }
+        const payload = await qqFlowMessages(id, since, url.searchParams.get('limit'))
+        if (payload) return json(res, 200, payload)
       }
       const limit = url.searchParams.get('limit') || '500'
       const cursor = url.searchParams.get('cursor') || ''
       const q = `/chatlab/sessions/${encodeURIComponent(id)}/messages?format=chatlab&since=${since}&limit=${encodeURIComponent(limit)}${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`
       const data = await call(q)
-      if (!isWx) {
-        try {
-          const ov = recentOverlay(0)
-          const extra = ov.msgs.filter((m) => String(m.chat) === String(id) && m.ts > since)
-          if (extra.length) {
-            const have = new Set((data.messages || []).map((m) => String(m.platformMessageId)))
-            const mapped = extra
-              .filter((m) => !have.has(String(m.id)))
-              .map((m) => ({
-                platformMessageId: String(m.id),
-                sender: m.uid || '',
-                accountName: m.name || m.uid || '',
-                timestamp: m.ts,
-                type: m.type,
-                content: m.t,
-              }))
-            const merged = [...(data.messages || []), ...mapped].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
-            const page = merged.slice(0, Number(limit) || 500)
-            data.messages = page
-            data.sync = Object.assign({}, data.sync || {}, {
-              nextSince: page.length ? page[page.length - 1].timestamp : since,
-              hasMore: merged.length > page.length,
-            })
-          }
-        } catch (e) { console.error('[bridge:qq] overlay messages failed:', e.message) }
-      }
       // 首次访问该会话时，后台补一次链接/文件正文（不阻塞本次响应）
       if (!linkCache.has(id)) { enrichSession(id).catch(() => {}) }
       return json(res, 200, enrichPayload(data, id))

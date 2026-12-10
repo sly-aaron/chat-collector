@@ -67,32 +67,27 @@ nt_msg.db ──decrypt(10s)──► plain.db ──双向 rowid 扫描──�
 - **看门狗**：单个子进程超过 150 s 未推进就杀掉，cursor 后退重试
 - **增量**：`auto.mjs` 每 5 分钟扫最近 10 天窗口，按消息 id 去重后追加（见 §6 的坑）
 
-## 5. 桥接的合并策略
+## 5. 桥接的取数策略
 
-QQ 的两个源**平权合并**：同一时间窗口内按消息 id 取并集，再按规则择优。
+**QQ 只有一个数据源：qqflow。** 索引侧的缺口（坏页截断、群名、名册、头像）都在 qqflow 内部修好了，
+桥接不再与本地索引取并集，只做三件事：消息归一、头像内联、补会话名与 ownerId。
 
 ```
 GET /sessions
-  ├─ qq:  v2 索引打底（会话/群名/私聊）
-  │        + qqflow 会话列表补名与补会话（5 分钟缓存）
-  │        + recentOverlay 补两边都没有的会话
-  └─ wechat: 直接代理 weflow /chatlab/sessions
+  ├─ qq:    qqflow /chatlab/sessions（5 分钟缓存）
+  └─ 微信:  代理 weflow /chatlab/sessions
 
 GET /sessions/:id/messages?since=
-  ├─ qq（合并）：
-  │    1. 两个源各取同窗口一份：qqflow 分页 + v2 的 jsonl
-  │    2. 按 platformMessageId 取并集（两边各有一批对方没有的消息）
-  │    3. 逐条合并：
-  │         · 正文拆成「类型标记 / 正文 / URL」三段
-  │         · 正文取信息量大的那条；标记与 URL 只要能拿到都带上
-  │         · 昵称取可用的那个（排除空、BOM 残渣 锘、裸 uid）
-  │    4. 排序后按 limit 切页，同秒不截断
-  ├─ qq（兜底）：两个源都没有数据时返回 null，走纯 v2 分支
-  └─ wechat: 代理 weflow，再补本地头像
+  ├─ qq:    qqflow /chatlab/sessions/:id/messages
+  │           · 正文归一（裸 uid → 空；空 → [无文本内容]）
+  │           · 头像：远程 URL → 磁盘缓存 → data URI（未命中先返回空，后台预热）
+  │           · 会话名：上游 name → 纯名称后备表（只读 index.json 的 name 字段）
+  ├─ 微信:  代理 weflow，再补本地头像与链接正文
+  └─ meta.ownerId 保证是成员 platformId（u_xxx）
 ```
 
-合并后的每条消息形如 `[链接] 标题 https://…`、`[图片] 说明文字`、`[拍一拍] 某某 拍了拍 某某`。
-
+`qqdirect` 仍然保留，但只在离线的索引维护脚本里用来补历史空洞和生成 uid→QQ 号映射表，
+**不在请求路径上**。
 
 ## 7. 生命周期
 
