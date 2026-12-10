@@ -10,7 +10,8 @@ import { loadIndexV2, messagesV2 } from '../qqdirect/qqrebuild.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const archive = join(here, '..', 'archive')
-const tokens = JSON.parse(readFileSync(join(archive, 'tokens.json'), 'utf8'))
+const readJsonSafe = (file) => JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+const tokens = readJsonSafe(join(archive, 'tokens.json'))
 const appCfg = (() => { try { return JSON.parse(readFileSync(join(archive, 'app.json'), 'utf8')) } catch { return {} } })()
 
 const args = process.argv.slice(2)
