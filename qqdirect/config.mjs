@@ -1,9 +1,19 @@
-// 统一配置：路径与密钥都从环境变量 / archive 读取，源码里不出现任何本机绝对路径或密钥。
+// 统一配置：路径与密钥都从环境变量 / archive 读取，源码里不出现本机绝对路径或密钥。
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+/** 向上找项目根：含 archive/ 或 .cache/ 的那一层（兼容仓库布局与 tools/ 布局） */
+function findRoot(start) {
+  let d = start
+  for (let i = 0; i < 4; i++) {
+    if (existsSync(join(d, 'archive')) || existsSync(join(d, '.cache'))) return d
+    d = dirname(d)
+  }
+  return resolve(start, '..')
+}
+
+export const REPO_ROOT = findRoot(dirname(fileURLToPath(import.meta.url)))
 export const CACHE = join(REPO_ROOT, '.cache', 'qq')
 export const V2 = join(CACHE, 'v2')
 export const MSGDIR = join(V2, 'msgs')
@@ -24,7 +34,6 @@ export function qqDbPath() {
   throw new Error('未配置 QQ 数据库路径：设置 QQ_DB_PATH，或在 archive/tokens.json 里写 "qqDb"')
 }
 
-/** QQ 同目录下的其它库（group_info.db 等） */
 export function qqDbSibling(name) {
   return join(dirname(qqDbPath()), name)
 }
@@ -43,7 +52,7 @@ export function qqKey() {
   throw new Error('未配置 QQ 密钥：设置 QQ_DB_KEY，或写入 archive/qq-key.txt')
 }
 
-/** QQ 自己的号（用于 ownerId / 头像反查）：QQ_UIN > archive/tokens.json:qq */
+/** 自己的 QQ 号：QQ_UIN > archive/tokens.json:qq */
 export function qqUin() {
   if (process.env.QQ_UIN) return String(process.env.QQ_UIN)
   const t = readJson(join(ARCHIVE, 'tokens.json'), {})
