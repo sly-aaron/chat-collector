@@ -39,7 +39,7 @@ GET {base}/sessions/:id/messages?format=chatlab&since=<unix>&limit=1000
 
 ```json
 {
-  "chatlab": { "version": "0.0.2", "generator": "qqdirect" },
+  "chatlab": { "version": "0.0.2", "generator": "qqflow+qqdirect" },
   "meta":    { "groupId": "668600249", "name": "LovelyTools 取证交流群2",
                "platform": "qq", "type": "group", "ownerId": "u_cDqMHn..." },
   "members": [ { "platformId": "u_xxx", "accountName": "张三", "avatar": "data:image/jpeg;base64,..." } ],
