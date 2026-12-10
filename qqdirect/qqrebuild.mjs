@@ -1,19 +1,25 @@
 // 全量重建 QQ 本地索引：直读解密库，输出 per-session jsonl + index.json（v2）
 import { DatabaseSync } from 'node:sqlite'
-import { existsSync, mkdirSync, openSync, writeSync, closeSync, readFileSync, writeFileSync, statSync, readdirSync, createWriteStream } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readSync, writeSync, closeSync, readFileSync, writeFileSync, statSync, readdirSync, createWriteStream } from 'node:fs'
 import { join } from 'node:path'
 import { decryptTo } from './qqdec.mjs'
-import { qqDbPath, qqKey, CACHE, V2, MSGDIR, INDEX, PLAIN } from './config.mjs'
 import { parseRow } from './qqparse.mjs'
 
+const SRC = 'D:\\ProgramData\\QQ Files\\Tencent Files\\1816388260\\nt_qq\\nt_db\\nt_msg.db'
+const KEY = "IvfvBb?'ccSXZ.jP"
+const ROOT = 'C:\\Users\\Aaron\\Documents\\deepseek-harness\\default-workspace\\chat-memory\\.cache\\qq'
+const PLAIN = join(ROOT, 'nt_msg.plain.db')
+const V2 = join(ROOT, 'v2')
+const MSGDIR = join(V2, 'msgs')
+const INDEX = join(V2, 'index.json')
 const log = (...a) => console.log('[rebuild]', ...a)
 
 function ensurePlain(force = false) {
-  mkdirSync(CACHE, { recursive: true })
-  const need = force || !existsSync(PLAIN) || statSync(qqDbPath()).mtimeMs > statSync(PLAIN).mtimeMs + 500
+  mkdirSync(ROOT, { recursive: true })
+  const need = force || !existsSync(PLAIN) || statSync(SRC).mtimeMs > statSync(PLAIN).mtimeMs + 500
   if (need) {
     const t0 = Date.now()
-    const pages = decryptTo(qqDbPath(), PLAIN, qqKey())
+    const pages = decryptTo(SRC, PLAIN, KEY)
     log(`decrypt pages=${pages} in ${Date.now() - t0}ms`)
   }
 }
@@ -22,9 +28,9 @@ function groupNames() {
   const map = new Map()
   try {
     const gsrc = 'D:\\ProgramData\\QQ Files\\Tencent Files\\1816388260\\nt_qq\\nt_db\\group_info.db'
-    const gout = join(CACHE, 'group_info.plain.db')
+    const gout = join(ROOT, 'group_info.plain.db')
     if (!existsSync(gout) || statSync(gsrc).mtimeMs > statSync(gout).mtimeMs + 500) {
-      decryptTo(gsrc, gout, qqKey())
+      decryptTo(gsrc, gout, KEY)
     }
     const gdb = new DatabaseSync(gout, { readOnly: true })
     for (const r of gdb.prepare('SELECT CAST("60001" AS TEXT) code, "60007" name FROM group_list').all()) {
@@ -118,7 +124,7 @@ export function rebuild() {
   }
   sessions.sort((a, b) => b.last - a.last)
   const total = sessions.reduce((a, s) => a + s.count, 0)
-  writeFileSync(INDEX, JSON.stringify({ version: 2, builtAt: Date.now(), source: statSync(qqDbPath()).mtimeMs, total, sessions }))
+  writeFileSync(INDEX, JSON.stringify({ version: 2, builtAt: Date.now(), source: statSync(SRC).mtimeMs, total, sessions }))
   log(`index v2 written sessions=${sessions.length} total=${total} sort+write=${Math.round((Date.now() - t1) / 1000)}s`)
   return { sessions, total }
 }
@@ -127,18 +133,51 @@ export function loadIndexV2() {
   try { return JSON.parse(readFileSync(INDEX, 'utf8')) } catch { return null }
 }
 
+/**
+ * 按行流式读会话文件。**不能整文件读进来再 split**：最大的会话有 50 万行、
+ * 80 MB，整读会把桥接常驻内存顶到 1 GB 以上。这里按 1 MiB 分块推进，
+ * 攒够 limit 条就停，内存只跟分块大小和返回条数有关。
+ */
+const CHUNK = 1 << 20
+
 export function messagesV2(chat, since = 0, limit = 500) {
   const f = join(MSGDIR, encodeURIComponent(chat) + '.jsonl')
   if (!existsSync(f)) return []
-  const out = []
-  for (const line of readFileSync(f, 'utf8').split('\n')) {
-    if (!line) continue
-    const o = JSON.parse(line)
-    if (since > 0 && o.ts <= since) continue
-    out.push(o)
-    if (out.length >= limit) break
+  let fd
+  try {
+    fd = openSync(f, 'r')
+  } catch {
+    return []
   }
-  return out
+  const out = []
+  const buf = Buffer.allocUnsafe(CHUNK)
+  let carry = ''
+  try {
+    for (;;) {
+      const n = readSync(fd, buf, 0, CHUNK, null)
+      if (n <= 0) break
+      const text = carry + buf.subarray(0, n).toString('utf8')
+      const lines = text.split('\n')
+      carry = lines.pop() || ''
+      for (const line of lines) {
+        if (!line) continue
+        let o
+        try { o = JSON.parse(line) } catch { continue }
+        if (since > 0 && o.ts <= since) continue
+        out.push(o)
+        if (out.length >= limit) return out
+      }
+    }
+    if (carry) {
+      try {
+        const o = JSON.parse(carry)
+        if (!(since > 0 && o.ts <= since)) out.push(o)
+      } catch { }
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return out.slice(0, limit)
 }
 
 if (process.argv[1] && process.argv[1].endsWith('qqrebuild.mjs')) {

@@ -420,7 +420,7 @@ const qqMergedMessages = async (id, since, limitRaw, skipUpstream = false) => {
   let v2rows = []
   if (hasV2) {
     try {
-      v2rows = messagesV2(id, since, Math.min(effLimit * 2 + 2000, 60000))
+      v2rows = messagesV2(id, since, Math.min(effLimit + 2000, 30000))
     } catch (e) {
       console.error('[bridge:qq] v2 read failed:', e.message)
     }
@@ -470,6 +470,9 @@ const qqMergedMessages = async (id, since, limitRaw, skipUpstream = false) => {
 
   for (const x of rows) {
     if (!x.accountName) x.accountName = x.sender || ''
+    // 两个源都没有正文：本地库里这条消息确实没存内容（空 body 或只有 uid 的系统事件）。
+    // 留空会让下游看起来像「解析失败」，标记出来至少保留「这里发生过一条消息」。
+    if (!x.content) x.content = '[无文本内容]'
   }
   const page = rows
   const uids = [...new Set(page.map((x) => x.sender).filter(Boolean))].slice(0, 120)
