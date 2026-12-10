@@ -329,55 +329,149 @@ const qfSessions = async () => {
   return qfListCache.list
 }
 
+// ---------- 两源合并（qqflow 与 qqdirect 平权） ----------
+
+const MARKER_RE = /\[(图片|文件|链接|拍一拍)\]/
+const URL_RE = /https?:\/\/[^\s"'<>\\)]+/
+
+/** 正文质量分：越大越有信息量。-1 表示不可用（空 / 裸 uid） */
+const contentScore = (text) => {
+  const s = String(text || '').trim()
+  if (!s) return -1
+  if (/^u_[A-Za-z0-9_\-]{8,}$/.test(s)) return -1
+  let sc = 0
+  if (MARKER_RE.test(s)) sc += 2
+  if (URL_RE.test(s)) sc += 2
+  sc += Math.min(s.length, 200) / 200
+  return sc
+}
+
+/** 拆出「类型标记 / 正文 / URL」三个部分 */
+const stripParts = (text) => {
+  let s = String(text || '').trim()
+  let marker = ''
+  const mk = s.match(/^\[(图片|文件|链接|拍一拍)\]/)
+  if (mk) {
+    marker = mk[1]
+    s = s.slice(mk[0].length).trim()
+  }
+  const url = (s.match(URL_RE) || [])[0] || ''
+  if (url) s = s.replace(url, '').trim()
+  return { marker, body: s, url }
+}
+
 /**
- * 混合模式取数：**正文用 qqflow**（解析器完整，图片/文件/回复都能出文本），
- * **元数据用 qqdirect**（群名、成员昵称、头像 data URI、ownerId）。
- * qqflow 解析失败（正文为空或只是裸 uid）时，按消息 id 用 v2 的内容回补。
- * 返回 null 表示上游没有数据，交给调用方走纯 qqdirect 分支。
+ * 合并两条正文：**正文取信息量大的那条**，类型标记与 URL 只要能拿到就都带上。
+ * 典型例子：qqflow 只给标题、qqdirect 只给 `[链接] URL`，合起来才是「[链接] 标题 URL」。
  */
-const qqHybridMessages = async (id, since, limitRaw) => {
+const mergeContent = (a, b) => {
+  if (contentScore(a) < 0 && contentScore(b) < 0) return ''
+  if (contentScore(a) < 0) return tidyContent(b)
+  if (contentScore(b) < 0) return tidyContent(a)
+  const A = stripParts(a)
+  const B = stripParts(b)
+  const body = A.body.length >= B.body.length ? A.body : B.body
+  const marker = A.marker || B.marker
+  const url = A.url || B.url
+  let out = marker ? '[' + marker + ']' : ''
+  if (body) out = out ? out + ' ' + body : body
+  if (url) out = out ? out + ' ' + url : url
+  return tidyContent(out)
+}
+
+/** 昵称可用性：非空、不是 BOM 残渣、不是裸 uid、不等于 uid 本身 */
+const usableName = (name, uid) => {
+  const t = String(name || '').trim()
+  if (!t || t === '锘') return false
+  if (/^u_[A-Za-z0-9_\-]{8,}$/.test(t)) return false
+  if (uid && t === uid) return false
+  return true
+}
+
+const pickMemberName = (a, b, uid) => {
+  if (usableName(a, uid)) return String(a).trim()
+  if (usableName(b, uid)) return String(b).trim()
+  return ''
+}
+
+/**
+ * 合并取数：qqflow 与 qqdirect **同一批次窗口内按消息 id 取并集**。
+ * 正文按信息量取优并互补（类型标记 / URL），昵称取可用的那个。
+ * 两个源各有对方缺的消息，并集比任何单源都全。
+ * 返回 null 表示两个源都没有数据，交给调用方兜底。
+ */
+const qqMergedMessages = async (id, since, limitRaw, skipUpstream = false) => {
   const limit0 = Number(limitRaw || 500)
   const effLimit = since <= 1 ? Math.max(limit0, 20000) : limit0
-  let up
-  try {
-    up = await call(`/chatlab/sessions/${encodeURIComponent(id)}/messages?format=chatlab&since=${since}&limit=${effLimit}`)
-  } catch (e) {
-    console.error('[bridge:qq] qqflow messages failed:', e.message)
-    return null
+
+  let up = null
+  if (!skipUpstream) {
+    try {
+      up = await call(`/chatlab/sessions/${encodeURIComponent(id)}/messages?format=chatlab&since=${since}&limit=${effLimit}`)
+    } catch (e) {
+      console.error('[bridge:qq] qqflow messages failed:', e.message)
+    }
   }
-  const raw = up.messages || []
-  if (!raw.length) return null
 
   const sess = metaOfSession(id)
-  const page = raw.map(normalizeQfMessage)
+  const hasV2 = Boolean(sess.chat)
 
-  // 与 v2 按消息 id 对齐：
-  //   1) qqflow 解析不出正文 → 用 v2 的
-  //   2) qqflow 出的是图片/文件/链接的「文字部分」，v2 带类型标记 → 补上前缀
-  //   3) 只有 uid 当昵称的 → 用 v2 的昵称
-  try {
-    const from = Math.max(0, (page[0].timestamp || since) - 5)
-    const rows = messagesV2(id, from, Math.min(effLimit + 2000, 40000))
-    const byId = new Map(rows.map((r) => [String(r.id), r]))
-    for (const x of page) {
-      const hit = byId.get(String(x.platformMessageId))
-      if (!hit) continue
-      const vt = String(hit.t || '')
-      const urlInVt = (vt.match(/https?:\/\/[^\s"'<>\\)]+/) || [])[0]
-      if (!x.content) {
-        if (vt) x.content = tidyContent(vt)
-      } else {
-        // qqflow 出的是「标题文字」，v2 里有类型标记和 URL —— 把缺的补上
-        const mk = vt.match(/^\[(图片|文件|链接|拍一拍)\]/)
-        if (mk && !x.content.includes('[' + mk[1] + ']')) x.content = '[' + mk[1] + '] ' + x.content
-        if (urlInVt && !x.content.includes(urlInVt)) x.content = x.content + ' ' + urlInVt
-      }
-      if (hit.n && (!x.accountName || x.accountName === x.sender)) x.accountName = hit.n
+  // 两源各取一份；v2 多留一些余量，避免窗口被 qqflow 的页边界裁掉
+  let v2rows = []
+  if (hasV2) {
+    try {
+      v2rows = messagesV2(id, since, Math.min(effLimit * 2 + 2000, 60000))
+    } catch (e) {
+      console.error('[bridge:qq] v2 read failed:', e.message)
     }
-  } catch (e) {
-    console.error('[bridge:qq] v2 content merge failed:', e.message)
   }
 
+  const qf = (up && up.messages) || []
+  if (!qf.length && !v2rows.length) return null
+
+  // 按 id 归并
+  const merged = new Map()
+  const put = (id, ts, type, uid, name, content) => {
+    const key = String(id)
+    const cur = merged.get(key)
+    if (!cur) {
+      merged.set(key, {
+        platformMessageId: key,
+        timestamp: Number(ts || 0),
+        type: Number(type || 0),
+        sender: uid || '',
+        accountName: name || '',
+        content: content || '',
+      })
+      return
+    }
+    if (!cur.sender && uid) cur.sender = uid
+    cur.accountName = pickMemberName(cur.accountName, name, cur.sender || uid)
+    cur.content = mergeContent(cur.content, content)
+    if (!cur.timestamp) cur.timestamp = Number(ts || 0)
+  }
+
+  for (const m of qf) {
+    const n = normalizeQfMessage(m)
+    put(n.platformMessageId, n.timestamp, n.type, n.sender, n.accountName, n.content)
+  }
+  for (const r of v2rows) {
+    put(r.id, r.ts, r.type, r.s || '', r.n || '', r.t || '')
+  }
+
+  // 排序 + 分页（同秒不截断）
+  let rows = [...merged.values()].sort((a, b) => a.timestamp - b.timestamp || String(a.platformMessageId).localeCompare(String(b.platformMessageId)))
+  if (rows.length > effLimit) {
+    const cut = rows[effLimit - 1].timestamp
+    let end = effLimit
+    while (end < rows.length && rows[end].timestamp === cut) end++
+    rows = rows.slice(0, end)
+  }
+
+  for (const x of rows) {
+    if (!x.accountName) x.accountName = x.sender || ''
+  }
+  const page = rows
   const uids = [...new Set(page.map((x) => x.sender).filter(Boolean))].slice(0, 120)
   await Promise.all(uids.map((u) => ensureQqAvatar(u)))
 
@@ -398,21 +492,26 @@ const qqHybridMessages = async (id, since, limitRaw) => {
   }
 
   const last = page[page.length - 1]
+  const moreByV2 = merged.size > page.length
   return {
-    chatlab: { version: '0.0.2', exportedAt: Math.floor(Date.now() / 1000), generator: 'qqflow+qqdirect' },
+    chatlab: {
+      version: '0.0.2',
+      exportedAt: Math.floor(Date.now() / 1000),
+      generator: up ? 'qqflow+qqdirect' : 'qqdirect',
+    },
     meta: {
       groupId: id,
-      name: pickName(sess.name, up.meta && up.meta.name, id, sess.kind === 'private' ? 'QQ ' : 'QQ群 '),
+      name: pickName(sess.name, up && up.meta && up.meta.name, id, sess.kind === 'private' ? 'QQ ' : 'QQ群 '),
       platform: 'qq',
-      type: sess.kind === 'private' ? 'private' : (up.meta && up.meta.type) || 'group',
+      type: sess.kind === 'private' ? 'private' : ((up && up.meta && up.meta.type) || 'group'),
       ownerId,
     },
     members: [...memberMap.values()].slice(0, 500),
     messages: page,
     sync: {
-      hasMore: Boolean(up.sync && up.sync.hasMore),
+      hasMore: moreByV2 || Boolean(up && up.sync && up.sync.hasMore),
       nextSince: last ? last.timestamp : since,
-      nextCursor: up.sync && up.sync.nextCursor,
+      nextCursor: up && up.sync && up.sync.nextCursor,
     },
   }
 }
@@ -510,14 +609,13 @@ const server = createServer(async (req, res) => {
       let since = Number(url.searchParams.get('since') || 0)
       if (!(since > 0)) since = 1
       if (!isWx) {
-        // 混合模式优先：qqflow 正文 + qqdirect 元数据。
+        // 合并取数优先：两源并集，按消息 id 择优合并。
         // 若已知该会话不在 qqflow（列表缓存有效），直接走 qqdirect，省掉一次慢请求。
         const qfIds = new Set(qfListCache.list.map((x) => String(x.id)))
-        const knownUp = qfIds.size === 0 || qfIds.has(id)
-        if (knownUp) {
-          const hybrid = await qqHybridMessages(id, since, url.searchParams.get('limit'))
-          if (hybrid) return json(res, 200, hybrid)
-        }
+        // 会话列表缓存有效且里面没有这个 id → 跳过上游请求，直接用本地索引
+        const skipUpstream = qfIds.size > 0 && !qfIds.has(id)
+        const mergedPayload = await qqMergedMessages(id, since, url.searchParams.get('limit'), skipUpstream)
+        if (mergedPayload) return json(res, 200, mergedPayload)
       }
       if (!isWx) {
         const v2 = loadIndexV2()

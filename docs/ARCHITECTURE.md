@@ -69,7 +69,7 @@ nt_msg.db ──decrypt(10s)──► plain.db ──双向 rowid 扫描──�
 
 ## 5. 桥接的合并策略
 
-QQ 走**混合取数**：正文用 qqflow（解析器完整），元数据用 qqdirect（群名、成员、头像）。
+QQ 的两个源**平权合并**：同一时间窗口内按消息 id 取并集，再按规则择优。
 
 ```
 GET /sessions
@@ -79,19 +79,20 @@ GET /sessions
   └─ wechat: 直接代理 weflow /chatlab/sessions
 
 GET /sessions/:id/messages?since=
-  ├─ qq（混合）：
-  │    1. qqflow 取消息（正文最完整）
-  │    2. 按消息 id 与 v2 对齐：
-  │         · qqflow 正文为空 / 只是裸 uid → 用 v2 的
-  │         · v2 有类型前缀（[图片] [文件] [链接]）→ 补到 qqflow 正文前
-  │         · v2 有 URL 而 qqflow 没有 → 追加
-  │         · 昵称是占位（锘 / 裸 uid）→ 用 v2 的
-  │    3. meta 用 v2 的群名 + 自己的 ownerId；members 合两边
-  ├─ qq（兜底）：会话不在 qqflow 时，直接用 v2 文件
+  ├─ qq（合并）：
+  │    1. 两个源各取同窗口一份：qqflow 分页 + v2 的 jsonl
+  │    2. 按 platformMessageId 取并集（两边各有一批对方没有的消息）
+  │    3. 逐条合并：
+  │         · 正文拆成「类型标记 / 正文 / URL」三段
+  │         · 正文取信息量大的那条；标记与 URL 只要能拿到都带上
+  │         · 昵称取可用的那个（排除空、BOM 残渣 锘、裸 uid）
+  │    4. 排序后按 limit 切页，同秒不截断
+  ├─ qq（兜底）：两个源都没有数据时返回 null，走纯 v2 分支
   └─ wechat: 代理 weflow，再补本地头像
 ```
 
-为什么这样分工，见 [COMPARISON 说明](CHATLAB.md)。
+合并后的每条消息形如 `[链接] 标题 https://…`、`[图片] 说明文字`、`[拍一拍] 某某 拍了拍 某某`。
+
 
 ## 7. 生命周期
 
