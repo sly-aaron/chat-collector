@@ -1,0 +1,28 @@
+{
+  "name": "chat-collector",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ChatLab 本地聊天数据源插件（微信 / QQ）：增量同步、头像昵称、链接正文、直读补全",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "bridge:wechat": "node bridge/bridge.mjs --platform wechat --port 5034",
+    "bridge:qq": "node bridge/bridge.mjs --platform qq --port 5035",
+    "qq:scan": "node qqdirect/qqbuildscan.mjs",
+    "qq:finalize": "node qqdirect/qqfinalize.mjs",
+    "qq:auto": "node qqdirect/auto.mjs",
+    "qq:catchup": "node qqdirect/catchup.mjs",
+    "qq:members": "node qqdirect/qqmembers.mjs",
+    "chatlab:split": "node bridge/chatlab-split.mjs"
+  },
+  "keywords": [
+    "chatlab",
+    "wechat",
+    "qq",
+    "data-source",
+    "archive"
+  ],
+  "license": "UNLICENSED"
+}
